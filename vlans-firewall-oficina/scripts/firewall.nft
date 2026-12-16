@@ -1,0 +1,77 @@
+#!/usr/sbin/nft -f
+#
+# firewall.nft - politica de la oficina para el router r1
+#
+# Se carga con:  sudo ip netns exec r1 nft -f firewall.nft
+#
+# Interfaces del router:
+#   eth0.10  VLAN 10  OFICINA      192.168.10.0/24
+#   eth0.20  VLAN 20  SERVIDORES   192.168.20.0/24
+#   eth0.30  VLAN 30  INVITADOS    192.168.30.0/24
+#   wan0     salida a internet     203.0.113.2
+#
+# Lo que se permite (todo lo demas, fuera):
+#   OFICINA    -> SERVIDORES   web (80/443) y ping
+#   OFICINA    -> internet     todo
+#   SERVIDORES -> internet     todo (actualizaciones)
+#   INVITADOS  -> internet     todo, y nada mas
+#   OFICINA    -> router       ssh, para administrarlo
+#   cualquiera -> router       ping al gateway
+
+# empezamos de cero: si se vuelve a cargar el fichero no se duplican reglas
+flush ruleset
+
+define OFICINA    = "eth0.10"
+define SERVIDORES = "eth0.20"
+define INVITADOS  = "eth0.30"
+define WAN        = "wan0"
+
+table inet filtro {
+
+    # trafico dirigido al propio router
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        ct state established,related accept
+        ct state invalid drop
+        iif lo accept
+
+        icmp type echo-request accept
+        iifname $OFICINA tcp dport 22 accept
+
+        counter comment "descartado hacia el router"
+    }
+
+    # trafico que el router reenvia de una red a otra
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        # las respuestas a conexiones ya permitidas siempre pasan
+        ct state established,related accept
+        ct state invalid drop
+
+        # oficina -> servidores: solo web y ping
+        iifname $OFICINA oifname $SERVIDORES tcp dport { 80, 443 } accept
+        iifname $OFICINA oifname $SERVIDORES icmp type echo-request accept
+
+        # salida a internet
+        iifname { $OFICINA, $SERVIDORES, $INVITADOS } oifname $WAN accept
+
+        # lo que llegue aqui se descarta por la politica; el contador
+        # sirve para ver cuanto se esta bloqueando
+        counter comment "descartado entre redes"
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
+
+# NAT: las IPs privadas no existen en internet, asi que al salir por la
+# WAN se cambian por la IP publica del router
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname $WAN masquerade
+    }
+}
